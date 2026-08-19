@@ -260,6 +260,28 @@ QLabel {
     color: #1C1E21;
 }
 
+QCheckBox {
+    spacing: 8px;
+    background: transparent;
+}
+
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border: 1.5px solid #999999;
+    border-radius: 3px;
+    background-color: #FFFFFF;
+}
+
+QCheckBox::indicator:hover {
+    border-color: #0A66C2;
+}
+
+QCheckBox::indicator:checked {
+    background-color: #0A66C2;
+    border-color: #0A66C2;
+}
+
 /* ── Scroll bars ─────────────────────────────────────────────────────────── */
 QScrollBar:vertical {
     background: #F3F2EF;

@@ -15,17 +15,26 @@ _DEFAULT_DB = Path(__file__).parent / "data" / "inventory.db"
 
 def _get_db_path() -> Path:
     """
-    Return the active DB path.
-    If a Git repo path is configured in settings, use data/inventory.db inside it.
-    Falls back to the local data/ folder if not configured.
+    Return the active DB path, based on the configured storage mode:
+      - "git":   data/inventory.db inside the configured Git repo folder
+      - "local": inventory.db inside the configured custom folder, if any
+    Falls back to the bundled data/ folder if nothing is configured.
     """
     try:
         import settings as cfg
-        repo = cfg.get("repo_path")
-        if repo:
-            p = Path(repo) / "data" / "inventory.db"
-            p.parent.mkdir(exist_ok=True)
-            return p
+        mode = cfg.get("storage_mode")
+        if mode == "git":
+            repo = cfg.get("repo_path")
+            if repo:
+                p = Path(repo) / "data" / "inventory.db"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                return p
+        else:
+            folder = cfg.get("local_data_path")
+            if folder:
+                p = Path(folder) / "inventory.db"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                return p
     except Exception:
         pass
     return _DEFAULT_DB

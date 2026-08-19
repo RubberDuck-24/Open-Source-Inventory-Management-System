@@ -10,14 +10,91 @@ from PySide6.QtWidgets import (
     QPushButton, QFileDialog, QFrame, QScrollArea, QWidget,
     QListWidget, QListWidgetItem, QMessageBox, QSizePolicy,
 )
-from PySide6.QtCore  import Qt, QSize
+from PySide6.QtCore  import Qt, QSize, QThread, Signal
 from PySide6.QtGui   import QPixmap, QIcon
 
 import sys
 import database as db
+import digikey_api
 
 IMAGES_DIR = Path(__file__).parent.parent / "images"
 IMAGES_DIR.mkdir(exist_ok=True)
+
+
+def _display_name(file_path: str) -> str:
+    """Short display name for an attachment - a local filename, or the
+    path portion of a URL (e.g. a DigiKey datasheet link)."""
+    if file_path.startswith("http://") or file_path.startswith("https://"):
+        from urllib.parse import urlparse, unquote
+        name = Path(urlparse(file_path).path).name
+        return unquote(name) or file_path
+    return Path(file_path).name
+
+
+# Keyword -> substring to look for among the user's existing category names.
+# Only matches an existing category; never creates a new one.
+_CATEGORY_KEYWORDS = [
+    ("microcontroller",          "microcontroller"),
+    ("operational amplifier",    "op-amp"),
+    ("op amp",                   "op-amp"),
+    ("op-amp",                   "op-amp"),
+    ("transistor",                "transistor"),
+    ("resistor",                  "resistor"),
+    ("capacitor",                 "capacitor"),
+    ("inductor",                  "inductor"),
+    ("coil",                      "inductor"),
+    ("choke",                     "inductor"),
+    ("logic",                     "logic"),
+    ("connector",                 "header"),
+    ("header",                    "header"),
+    ("jst",                       "jst"),
+]
+
+
+def _guess_category_id(categories, dk_text: str):
+    """Best-effort match of DigiKey's category/family text against the
+    user's existing category names. Returns a category id, or None."""
+    dk_text = (dk_text or "").lower()
+    if not dk_text:
+        return None
+    for keyword, target in _CATEGORY_KEYWORDS:
+        if keyword in dk_text:
+            for c in categories:
+                if target in c["name"].lower():
+                    return c["id"]
+    return None
+
+
+class DigiKeyLookupWorker(QThread):
+    done   = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, part_number: str):
+        super().__init__()
+        self._part_number = part_number
+
+    def run(self):
+        try:
+            result = digikey_api.lookup_part(self._part_number)
+        except digikey_api.DigiKeyError as e:
+            self.failed.emit(str(e))
+            return
+        except Exception as e:
+            self.failed.emit(f"Unexpected error: {e}")
+            return
+
+        photo_url = result.get("photo_url")
+        if photo_url:
+            try:
+                ext = Path(photo_url.split("?")[0]).suffix or ".jpg"
+                safe_name = "".join(c for c in self._part_number if c.isalnum() or c in "-_") or "digikey_part"
+                dest = IMAGES_DIR / f"{safe_name}{ext}"
+                dest.write_bytes(digikey_api.fetch_photo_bytes(photo_url))
+                result["local_photo_path"] = str(dest)
+            except Exception:
+                result["local_photo_path"] = ""
+
+        self.done.emit(result)
 
 
 class PartDialog(QDialog):
@@ -27,6 +104,7 @@ class PartDialog(QDialog):
         self.image_path = ""
         self._new_attachments: list[tuple[str,str]] = []   # (label, src_path)
         self._del_attachments: list[int] = []               # attachment ids to delete
+        self._dk_worker = None
 
         self.setWindowTitle("Edit Part" if part_id else "Add New Part")
         self.setMinimumSize(640, 680)
@@ -90,7 +168,16 @@ class PartDialog(QDialog):
         self.f_cat     = QComboBox()
 
         left.addRow(lbl("NAME *"),        self.f_name)
-        left.addRow(lbl("PART NUMBER"),   self.f_pn)
+
+        pn_row = QHBoxLayout(); pn_row.setSpacing(6)
+        pn_row.addWidget(self.f_pn)
+        self.btn_dk_lookup = QPushButton("🔎 DigiKey")
+        self.btn_dk_lookup.setObjectName("btn_secondary")
+        self.btn_dk_lookup.setToolTip("Look up this part number on DigiKey and auto-fill details + datasheet")
+        self.btn_dk_lookup.clicked.connect(self._lookup_digikey)
+        pn_row.addWidget(self.btn_dk_lookup)
+        left.addRow(lbl("PART NUMBER"), pn_row)
+
         left.addRow(lbl("VALUE"),         self.f_value)
         left.addRow(lbl("PACKAGE"),       self.f_package)
         left.addRow(lbl("MANUFACTURER"),  self.f_mfr)
@@ -277,7 +364,7 @@ class PartDialog(QDialog):
     # ── Attachments ───────────────────────────────────────────────────────
 
     def _add_att_row(self, att_id, label: str, file_path: str):
-        item = QListWidgetItem(f"📄  {label}  —  {Path(file_path).name}")
+        item = QListWidgetItem(f"📄  {label}  —  {_display_name(file_path)}")
         item.setData(Qt.UserRole, (att_id, label, file_path))
         self.att_list.addItem(item)
 
@@ -292,6 +379,70 @@ class PartDialog(QDialog):
             item = QListWidgetItem(f"📄  {label}  —  {fname}  [new]")
             item.setData(Qt.UserRole, (None, label, path))
             self.att_list.addItem(item)
+
+    # ── DigiKey lookup ────────────────────────────────────────────────────
+
+    def _lookup_digikey(self):
+        part_number = self.f_pn.text().strip()
+        if not part_number:
+            QMessageBox.information(
+                self, "Part Number Needed",
+                "Enter a DigiKey or manufacturer part number first."
+            )
+            return
+
+        self.btn_dk_lookup.setText("Looking up…")
+        self.btn_dk_lookup.setEnabled(False)
+
+        self._dk_worker = DigiKeyLookupWorker(part_number)
+        self._dk_worker.done.connect(self._on_dk_lookup_done)
+        self._dk_worker.failed.connect(self._on_dk_lookup_failed)
+        self._dk_worker.start()
+
+    def _on_dk_lookup_done(self, result: dict):
+        self.btn_dk_lookup.setText("🔎 DigiKey")
+        self.btn_dk_lookup.setEnabled(True)
+
+        name_source = result.get("part_number") or result.get("detailed_description") or result.get("description")
+        if name_source and not self.f_name.text().strip():
+            self.f_name.setText(name_source)
+        if result.get("manufacturer"):
+            self.f_mfr.setText(result["manufacturer"])
+        if result.get("description") and not self.f_desc.toPlainText().strip():
+            self.f_desc.setPlainText(result["description"])
+        if result.get("package"):
+            self.f_package.setText(result["package"])
+        if result.get("value") and not self.f_value.text().strip():
+            self.f_value.setText(result["value"])
+
+        local_photo = result.get("local_photo_path")
+        if local_photo:
+            self.image_path = local_photo
+            self._show_image(local_photo)
+
+        if self.f_cat.currentData() is None:
+            combined = f"{result.get('category_name', '')} {result.get('family_name', '')}"
+            cat_id = _guess_category_id(db.get_all_categories(), combined)
+            if cat_id is not None:
+                for i in range(self.f_cat.count()):
+                    if self.f_cat.itemData(i) == cat_id:
+                        self.f_cat.setCurrentIndex(i)
+                        break
+
+        datasheet_url = result.get("datasheet_url")
+        if datasheet_url:
+            self._new_attachments.append(("Datasheet (DigiKey)", datasheet_url))
+            self._add_att_row(None, "Datasheet (DigiKey)", datasheet_url)
+
+        msg = "Part details filled in from DigiKey."
+        if not datasheet_url:
+            msg += "\n(No datasheet link was found for this part.)"
+        QMessageBox.information(self, "DigiKey Lookup", msg)
+
+    def _on_dk_lookup_failed(self, error: str):
+        self.btn_dk_lookup.setText("🔎 DigiKey")
+        self.btn_dk_lookup.setEnabled(True)
+        QMessageBox.warning(self, "DigiKey Lookup Failed", error)
 
     def _remove_attachment(self):
         row = self.att_list.currentRow()

@@ -12,8 +12,8 @@ from PySide6.QtWidgets import (
     QHeaderView, QTreeWidget, QTreeWidgetItem, QFrame, QScrollArea,
     QSizePolicy, QMessageBox, QAbstractItemView,
 )
-from PySide6.QtCore  import Qt, QTimer, QSize
-from PySide6.QtGui   import QPixmap, QIcon, QFont, QColor
+from PySide6.QtCore  import Qt, QTimer, QSize, QUrl
+from PySide6.QtGui   import QPixmap, QIcon, QFont, QColor, QDesktopServices
 
 import database as db
 from ui.part_dialog      import PartDialog
@@ -480,7 +480,12 @@ class MainWindow(QMainWindow):
     # ── File / datasheet ──────────────────────────────────────────────────
 
     def _open_file(self, path: str):
-        if not path or not Path(path).exists():
+        if not path:
+            return
+        if path.startswith("http://") or path.startswith("https://"):
+            QDesktopServices.openUrl(QUrl(path))
+            return
+        if not Path(path).exists():
             QMessageBox.warning(self, "File not found", f"Cannot find:\n{path}")
             return
         if sys.platform == "win32":
@@ -509,13 +514,19 @@ class MainWindow(QMainWindow):
         dlg = SettingsDialog(self)
         dlg.exec()
         # Update sync button state
+        is_git = cfg.get("storage_mode") == "git"
         repo = cfg.get("repo_path")
-        self.btn_sync.setEnabled(bool(repo))
-        self.btn_sync.setToolTip(
-            f"Sync with: {repo}" if repo else "Set a repo path in Settings first"
-        )
+        self.btn_sync.setEnabled(is_git and bool(repo))
+        if not is_git:
+            self.btn_sync.setToolTip("Switch to Git-synced storage in Settings to enable sync")
+        else:
+            self.btn_sync.setToolTip(
+                f"Sync with: {repo}" if repo else "Set a repo path in Settings first"
+            )
 
     def _auto_sync_on_startup(self):
+        if cfg.get("storage_mode") != "git":
+            return
         if not cfg.get("auto_sync"):
             return
         repo = cfg.get("repo_path")
@@ -525,6 +536,13 @@ class MainWindow(QMainWindow):
         self._run_sync(git_sync.pull_only, repo)
 
     def _sync(self):
+        if cfg.get("storage_mode") != "git":
+            QMessageBox.information(
+                self, "Local Storage Mode",
+                "Sync is only available in Git-synced storage mode. "
+                "Switch modes in Settings first."
+            )
+            return
         repo = cfg.get("repo_path")
         if not repo:
             QMessageBox.information(
